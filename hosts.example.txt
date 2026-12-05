@@ -1,0 +1,10 @@
+# Cert Watch host list - copy to hosts.txt and edit.
+# One HOST[:PORT] per line (default port 443). Blank lines and # comments are ignored.
+# Only list hosts you own or are authorised to monitor.
+
+example.com
+www.example.com
+api.example.com:8443        # inline comments are fine
+mail.example.com:993        # IMAPS
+[2001:db8::10]:443          # IPv6 literal in brackets
+10.0.0.5:9443               # IP targets are matched against IP SANs, no SNI sent
