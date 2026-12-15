@@ -483,5 +483,69 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 2)
 
 
+class TestV11(unittest.TestCase):
+    def _main(self, argv, results):
+        buf = io.StringIO()
+        with mock.patch.object(cw, "check_all", return_value=results), redirect_stdout(buf):
+            code = cw.main(argv)
+        return code, buf.getvalue()
+
+    def test_arg_validation(self):
+        bad = [["x.example", "-p", "0"], ["x.example", "-p", "70000"], ["x.example", "-t", "0"],
+               ["x.example", "-t", "-2"], ["x.example", "-w", "0"], ["x.example", "--warn", "-1"],
+               ["x.example", "--crit", "-1"], ["x.example", "--watch", "0"], ["x.example", "-r", "-1"],
+               ["x.example", "-t", "nan"]]
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            for argv in bad:
+                with self.subTest(argv=argv), self.assertRaises(SystemExit) as cm:
+                    cw.main(argv)
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_missing_hosts_file_is_friendly(self):
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.assertRaises(SystemExit) as cm:
+            cw.main(["-f", "/definitely/not/here.txt"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("hosts file not found", err.getvalue())
+        self.assertNotIn("Errno", err.getvalue())
+        with self.assertRaises(cw.HostsFileError):
+            cw.read_hosts_file(tempfile.gettempdir())
+
+    def test_fail_on(self):
+        warn = [cw.Result("x.example", 443, status=cw.WARN)]
+        crit = [cw.Result("x.example", 443, status=cw.CRIT, error="refused")]
+        self.assertEqual(self._main(["x.example", "-q"], warn)[0], 1)
+        self.assertEqual(self._main(["x.example", "-q", "--fail-on", "crit"], warn)[0], 0)
+        self.assertEqual(self._main(["x.example", "-q", "--fail-on", "crit"], crit)[0], 2)
+        self.assertEqual(self._main(["x.example", "-q", "--fail-on", "never"], crit)[0], 0)
+        self.assertEqual(cw.exit_code_for([], "warn"), 0)
+
+    def test_csv(self):
+        import csv as _csv
+        ok, _, _ = run_check("test.example.com", FakeTLSSocket(RSA_DER),
+                             policy=cw.Policy(allow_self_signed=True))
+        err = cw.Result("down.example", 8443, status=cw.CRIT, error="connection refused")
+        code, out = self._main(["x.example", "--csv"], [ok, err])
+        rows = list(_csv.DictReader(io.StringIO(out)))
+        self.assertEqual(code, 2)
+        self.assertEqual(rows[0]["status"], "OK")
+        self.assertEqual(rows[0]["host"], "test.example.com")
+        self.assertEqual(rows[0]["key"], "RSA 2048")
+        self.assertRegex(rows[0]["not_after"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(rows[1]["status"], "ERROR")
+        self.assertEqual(rows[1]["port"], "8443")
+        self.assertEqual(rows[1]["notes"], "connection refused")
+        self.assertEqual(list(rows[0].keys()), cw.CSV_FIELDS)
+
+    def test_output_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "report.md")
+            code, out = self._main(["x.example", "--markdown", "-q", "-o", path],
+                                   [cw.Result("x.example", 443)])
+            self.assertEqual(out, "")
+            with open(path, encoding="utf-8") as fh:
+                self.assertIn("## Cert Watch report", fh.read())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import csv
 import datetime as dt
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -32,7 +34,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 USER_AGENT = f"cert-watch/{__version__} (+https://github.com/nexus-ygk/cert-watch)"
 
 OK, WARN, CRIT = 0, 1, 2
@@ -102,11 +104,32 @@ def _parse_port(p: str, spec: str) -> int:
     return port
 
 
+class HostsFileError(ValueError):
+    pass
+
+
 def read_hosts_file(path: str) -> list[str]:
-    """Read host specs from a file: one per line, ``#`` comments, blank lines ok."""
+    """Read host specs from a file: one per line, ``#`` comments, blank lines ok.
+
+    Raises HostsFileError with a readable message for a missing, unreadable,
+    or binary file."""
     out = []
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
+    try:
+        fh = open(path, encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise HostsFileError(f"hosts file not found: {path}") from None
+    except IsADirectoryError:
+        raise HostsFileError(f"hosts file is a directory: {path}") from None
+    except PermissionError:
+        raise HostsFileError(f"no permission to read hosts file: {path}") from None
+    except OSError as e:
+        raise HostsFileError(f"cannot read hosts file {path}: {e.strerror or e}") from None
+    with fh:
+        try:
+            lines = fh.readlines()
+        except UnicodeDecodeError:
+            raise HostsFileError(f"hosts file is not UTF-8 text: {path}") from None
+        for line in lines:
             line = line.split("#", 1)[0].strip()
             if line:
                 out.extend(line.split())
@@ -733,6 +756,59 @@ def render_markdown(results: list[Result]) -> str:
     return "\n".join(out) + "\n"
 
 
+CSV_FIELDS = ["status", "host", "port", "ip", "days_left", "not_after", "issuer", "subject",
+              "san", "tls_version", "cipher", "key", "signature_algorithm", "chain_valid",
+              "hostname_match", "self_signed", "sha256_fingerprint", "notes"]
+
+
+def _iso_z(d: dt.datetime) -> str:
+    d = d.astimezone(dt.timezone.utc)
+    return f"{d.year:04d}-{d.month:02d}-{d.day:02d}T{d.hour:02d}:{d.minute:02d}:{d.second:02d}Z"
+
+
+def render_csv(results: list[Result], header: bool = True) -> str:
+    """One row per host, for spreadsheets and inventories."""
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    if header:
+        w.writerow(CSV_FIELDS)
+    for r in results:
+        d = r.to_dict()
+        c = r.cert or {}
+
+        def b(v: Any) -> str:
+            return "" if v is None else ("yes" if v else "no")
+        w.writerow([
+            r.status_name, r.host, r.port, d["ip"] or "",
+            "" if r.days_left is None else r.days_left,
+            _iso_z(c["not_after"]) if c else "",
+            d["issuer"] or "", d["subject"] or "",
+            " ".join(d["san_dns"] + d["san_ip"]),
+            r.tls_version or "", r.cipher or "", _key(r) if c else "",
+            d["signature_algorithm"] or "",
+            b(r.chain_valid), b(r.hostname_match), b(r.self_signed),
+            d["sha256_fingerprint"] or "", _notes(r),
+        ])
+    return buf.getvalue()
+
+
+FAIL_ON = {"warn": WARN, "crit": CRIT, "never": None}
+
+
+def exit_code_for(results: list[Result], fail_on: str = "warn") -> int:
+    """Map results to an exit code according to --fail-on.
+
+    warn  (default) 1 on any WARN, 2 on any CRIT/ERROR
+    crit  0 for warnings, 2 on any CRIT/ERROR
+    never always 0 (report only)
+    """
+    worst = overall_exit_code(results)
+    threshold = FAIL_ON[fail_on]
+    if threshold is None or worst < threshold:
+        return OK
+    return worst
+
+
 def render_json(results: list[Result], warn: int, crit: int, compact: bool = False) -> str:
     """Pretty JSON, or one line per run (NDJSON) when ``compact`` (used by --watch)."""
     return json.dumps({
@@ -780,6 +856,28 @@ def post_webhook(url: str, payload: dict[str, Any], timeout: float = 10.0) -> tu
 # --------------------------------------------------------------------------- #
 
 
+def _int_range(lo: int, hi: int):
+    def conv(value: str) -> int:
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError(f"{value!r} is not a whole number") from None
+        if not lo <= n <= hi:
+            raise argparse.ArgumentTypeError(f"must be between {lo} and {hi} (got {n})")
+        return n
+    return conv
+
+
+def _positive_float(value: str) -> float:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number") from None
+    if not f > 0 or f != f or f == float("inf"):
+        raise argparse.ArgumentTypeError(f"must be greater than 0 (got {value})")
+    return f
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cert_watch.py",
@@ -789,28 +887,33 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("hosts", nargs="*", metavar="HOST[:PORT]", help="hosts to check (default port 443)")
     p.add_argument("-f", "--file", action="append", default=[], metavar="PATH",
                    help="read hosts from file (one per line, # comments); repeatable")
-    p.add_argument("--warn", type=int, default=30, metavar="DAYS", help="warn when <= DAYS left (default 30)")
-    p.add_argument("--crit", type=int, default=7, metavar="DAYS", help="critical when <= DAYS left (default 7)")
-    p.add_argument("-t", "--timeout", type=float, default=10.0, metavar="SEC", help="per-connection timeout (default 10)")
-    p.add_argument("-r", "--retries", type=int, default=2, metavar="N",
+    p.add_argument("--warn", type=_int_range(0, 3650), default=30, metavar="DAYS", help="warn when <= DAYS left (default 30)")
+    p.add_argument("--crit", type=_int_range(0, 3650), default=7, metavar="DAYS", help="critical when <= DAYS left (default 7)")
+    p.add_argument("-t", "--timeout", type=_positive_float, default=10.0, metavar="SEC", help="per-connection timeout (default 10)")
+    p.add_argument("-r", "--retries", type=_int_range(0, 10), default=2, metavar="N",
                    help="retries on transient network errors (default 2)")
-    p.add_argument("-w", "--workers", type=int, default=10, help="concurrent checks (default 10)")
-    p.add_argument("-p", "--port", type=int, default=443, help="default port when none given (default 443)")
+    p.add_argument("-w", "--workers", type=_int_range(1, 256), default=10, help="concurrent checks (default 10)")
+    p.add_argument("-p", "--port", type=_int_range(1, 65535), default=443, help="default port when none given (default 443)")
     p.add_argument("--cafile", metavar="PEM", help="extra CA bundle (e.g. your internal CA)")
     p.add_argument("--ignore-chain", action="store_true", help="don't treat chain verification failure as critical")
     p.add_argument("--ignore-hostname", action="store_true", help="don't treat hostname mismatch as critical")
     p.add_argument("--allow-self-signed", action="store_true", help="don't treat self-signed certs as critical")
-    p.add_argument("--min-rsa-bits", type=int, default=2048, metavar="N", help="warn below this RSA size (default 2048)")
+    p.add_argument("--min-rsa-bits", type=_int_range(0, 16384), default=2048, metavar="N", help="warn below this RSA size (default 2048)")
     fmt = p.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="JSON output")
     fmt.add_argument("--markdown", action="store_true", help="Markdown table (great for $GITHUB_STEP_SUMMARY)")
+    fmt.add_argument("--csv", action="store_true", help="CSV, one row per host (spreadsheets / inventories)")
     p.add_argument("-v", "--details", action="store_true", help="table mode: print per-host certificate details")
     col = p.add_mutually_exclusive_group()
     col.add_argument("--color", dest="color", action="store_const", const=True, default=None, help="force colour")
     col.add_argument("--no-color", dest="color", action="store_const", const=False, help="disable colour")
-    p.add_argument("--watch", type=float, metavar="MINUTES", help="re-check every MINUTES until interrupted")
+    p.add_argument("--watch", type=_positive_float, metavar="MINUTES", help="re-check every MINUTES until interrupted")
     p.add_argument("--webhook", metavar="URL", default=os.environ.get("CERT_WATCH_WEBHOOK"),
                    help="POST a summary here when anything is WARN/CRIT (env: CERT_WATCH_WEBHOOK)")
+    p.add_argument("--fail-on", choices=list(FAIL_ON), default="warn",
+                   help="exit non-zero on: warn (default, 1=warn 2=crit), crit (ignore warnings), never (always 0)")
+    p.add_argument("-o", "--output", metavar="FILE",
+                   help="also write the report (table/json/markdown/csv) to FILE")
     p.add_argument("-q", "--quiet", action="store_true", help="no output; rely on exit code")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
@@ -834,22 +937,35 @@ def run_once(args: argparse.Namespace, targets: list[tuple[str, int]], policy: P
              last_signature: Any = None) -> tuple[int, Any]:
     results = check_all(targets, workers=args.workers, timeout=args.timeout,
                         cafile=args.cafile, policy=policy, retries=max(0, args.retries))
-    if not args.quiet:
+    report = None
+    if not args.quiet or args.output:
         if args.json:
-            print(render_json(results, args.warn, args.crit, compact=bool(args.watch)))
+            report = render_json(results, args.warn, args.crit, compact=bool(args.watch)) + "\n"
         elif args.markdown:
-            print(render_markdown(results))
+            report = render_markdown(results) + "\n"
+        elif args.csv:
+            # in --watch mode only the first run prints the header row
+            report = render_csv(results, header=last_signature is None or not args.watch)
         else:
-            color = use_color(sys.stdout, args.color)
-            print(render_table(results, color=color, details=args.details))
-            print()
-            print(render_summary_line(results))
-        sys.stdout.flush()
+            color = use_color(sys.stdout, args.color) and not args.quiet
+            report = (render_table(results, color=color, details=args.details) + "\n\n"
+                      + render_summary_line(results) + "\n")
+        if not args.quiet:
+            sys.stdout.write(report)
+            sys.stdout.flush()
+        if args.output:
+            plain = _ANSI_RE.sub("", report)
+            mode = "a" if (args.watch and last_signature is not None) else "w"
+            try:
+                with open(args.output, mode, encoding="utf-8", newline="") as fh:
+                    fh.write(plain)
+            except OSError as e:
+                print(f"cert-watch: cannot write {args.output}: {e.strerror or e}", file=sys.stderr)
     signature = tuple((r.target, r.status_name, r.days_left) for r in results if r.status != OK)
     if args.webhook and signature and signature != last_signature:
         ok, info = post_webhook(args.webhook, webhook_payload(results), timeout=args.timeout)
         print(f"webhook: {'sent' if ok else 'FAILED'} ({info})", file=sys.stderr)
-    return overall_exit_code(results), signature
+    return exit_code_for(results, args.fail_on), signature
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -859,7 +975,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--crit must be <= --warn")
     try:
         targets = collect_targets(args)
-    except (HostParseError, OSError) as e:
+    except (HostParseError, HostsFileError) as e:
         parser.error(str(e))
     if not targets:
         parser.error("no hosts given (pass HOST[:PORT] arguments or -f hosts.txt)")

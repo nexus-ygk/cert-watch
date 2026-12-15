@@ -22,8 +22,8 @@ python cert_watch.py example.com api.example.com:8443 --warn 30 --crit 7
 - 🔒 **TLS config** — negotiated protocol version and cipher; legacy TLS 1.0/1.1 flagged
 - 🔑 **Key & signature** — RSA size, EC curve, Ed25519/Ed448; weak RSA (< 2048) and SHA-1/MD5 signatures flagged
 - ⚡ **Concurrent** checks with per-connection timeout and automatic retry on transient resets
-- 🖥️ **Output** — coloured table (`-v` for per-host details), `--json`, or `--markdown` (perfect for `$GITHUB_STEP_SUMMARY`)
-- 🚦 **CI exit codes** — `0` OK · `1` warning · `2` critical or error
+- 🖥️ **Output** — coloured table (`-v` for per-host details), `--json`, `--markdown` (perfect for `$GITHUB_STEP_SUMMARY`) or `--csv` (spreadsheets / inventories); `-o FILE` saves a copy
+- 🚦 **CI exit codes** — `0` OK · `1` warning · `2` critical or error, tunable with `--fail-on warn|crit|never`
 - 🔁 **`--watch N`** — re-check every N minutes
 - 🔔 **`--webhook URL`** — POST a Discord/Slack-compatible summary when anything is WARN/CRIT
 
@@ -34,7 +34,7 @@ curl -O https://raw.githubusercontent.com/nexus-ygk/cert-watch/main/cert_watch.p
 python3 cert_watch.py --help
 ```
 
-Or clone the repo. That's it — there are no dependencies.
+Or download the latest **Source code (zip)** from [Releases](https://github.com/nexus-ygk/cert-watch/releases/latest), or clone the repo. That's it — there are no dependencies.
 
 ## Usage
 
@@ -51,6 +51,10 @@ python cert_watch.py -f hosts.txt --warn 45 --crit 14 -v
 # Machine-readable
 python cert_watch.py -f hosts.txt --json > report.json
 python cert_watch.py -f hosts.txt --markdown > report.md
+python cert_watch.py -f hosts.txt --csv -o certs.csv      # open in Excel / Sheets
+
+# Only fail CI on critical problems (warnings stay green)
+python cert_watch.py -f hosts.txt --fail-on crit
 
 # Internal services behind a private CA
 python cert_watch.py -f internal.txt --cafile ./corp-root-ca.pem
@@ -114,6 +118,8 @@ OCSP stapling and Certificate Transparency checks are intentionally out of scope
 | `1` | At least one WARN, nothing worse |
 | `2` | At least one CRIT or ERROR (also used for bad CLI usage) |
 
+`--fail-on crit` returns `0` for warnings (only CRIT/ERROR fail), and `--fail-on never` always returns `0` (report-only runs). Bad CLI usage still exits `2`.
+
 ## Options
 
 ```
@@ -130,7 +136,9 @@ HOST[:PORT] ...           hosts to check (default port 443)
 --ignore-hostname         hostname mismatch is not critical
 --allow-self-signed       self-signed certs are not critical
 --min-rsa-bits N          warn below this RSA size (default 2048)
---json | --markdown       output format (default: table)
+--json | --markdown | --csv   output format (default: table)
+-o, --output FILE         also write the report to FILE (no colours; appended in --watch mode)
+--fail-on warn|crit|never which statuses give a non-zero exit code (default warn)
 -v, --details             per-host certificate details (table mode)
 --color | --no-color      force / disable colour (NO_COLOR is honoured)
 --watch MINUTES           re-check every MINUTES until Ctrl-C
@@ -199,7 +207,15 @@ jobs:
           path: report.json
 ```
 
-The job fails (red ❌ + GitHub email) on WARN or CRIT, the Markdown table lands on the run's summary page, and the optional webhook pings your channel. Want warnings to stay green? Append `|| [ $? -eq 1 ]` to the check command so only exit code 2 (critical/error) fails the job.
+The job fails (red ❌ + GitHub email) on WARN or CRIT, the Markdown table lands on the run's summary page, and the optional webhook pings your channel. Want warnings to stay green? Add `--fail-on crit` so only critical problems and errors fail the job.
+
+## What's new in 1.1.0
+
+- `--csv` output and `-o/--output FILE`
+- `--fail-on warn|crit|never` to choose which statuses fail the exit code
+- Input validation: ports must be 1-65535, `-t`/`-w`/`--watch` must be > 0, `--warn`/`--crit` can't be negative, and a missing or unreadable `-f` hosts file gives a clear message
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## How it works
 
